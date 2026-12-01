@@ -653,26 +653,96 @@ const makePayment = async (req, res, next) => {
     const customer = await Customer.findById(collection.customerId);
     if (!customer) return next(errorHandler(404, 'Customer not found'));
 
-    const prevDue = Number(collection.amountDue) || 0;
-    const appliedToDue = round2(Math.min(prevDue, paidAmount));
-    const remainingDue = round2(prevDue - paidAmount);
+    const prevDue = round2(Number(collection.amountDue) || 0);
+    const appliedToCurrent = round2(Math.min(prevDue, paidAmount));
+    const remainingBillDue = round2(Math.max(0, prevDue - paidAmount));
+    let leftover = round2(Math.max(0, paidAmount - appliedToCurrent));
+    const paymentDate = new Date();
 
-    if (remainingDue <= 0) {
+    if (remainingBillDue <= 0) {
       collection.status = 'Paid';
-      customer.advanceAmount = round2(
-        (Number(customer.advanceAmount) || 0) + Math.abs(remainingDue)
-      );
       collection.amountDue = 0;
     } else {
       collection.status = collection.status === 'Overdue' ? 'Overdue' : 'Pending';
-      collection.amountDue = remainingDue;
+      collection.amountDue = remainingBillDue;
     }
 
-    customer.remainingBalance = round2(
-      Math.max(0, (Number(customer.remainingBalance) || 0) - appliedToDue)
-    );
+    // Waterfall leftover amount across any other unpaid bills (oldest first) for this customer
+    let appliedToOtherBills = 0;
+    const settledOtherBills = [];
+    if (leftover > 0) {
+      const otherUnpaidBills = await Collection.find({
+        _id: { $ne: collection._id },
+        customerId: customer._id,
+        status: { $in: ['Overdue', 'Pending'] },
+        amountDue: { $gt: 0 },
+      }).sort({ year: 1, month: 1, createdAt: 1 });
 
-    collection.amountPaid = round2((Number(collection.amountPaid) || 0) + paidAmount);
+      for (const other of otherUnpaidBills) {
+        if (leftover <= 0) break;
+        const otherDue = round2(Number(other.amountDue) || 0);
+        const take = round2(Math.min(otherDue, leftover));
+        if (take <= 0) continue;
+
+        other.amountDue = round2(Math.max(0, otherDue - take));
+        other.amountPaid = round2((Number(other.amountPaid) || 0) + take);
+        other.status = other.amountDue === 0 ? 'Paid' : other.status === 'Overdue' ? 'Overdue' : 'Pending';
+        other.paymentMode = mode;
+        other.transactionId = mode === 'online' ? trimmedTxnId : null;
+        if (req.user) other.userId = req.user.id;
+        other.payments.push({
+          amount: take,
+          paymentMode: mode,
+          transactionId: mode === 'online' ? trimmedTxnId : null,
+          collectedBy: req.user.id,
+          date: paymentDate,
+        });
+        await other.save();
+
+        if (other.gstInvoiceId) {
+          const otherGst = await GstInvoice.findById(other.gstInvoiceId);
+          if (otherGst && !otherGst.isCancelled) {
+            const invTake = round2(Math.min(otherGst.balanceDue, take));
+            otherGst.amountPaid = round2((Number(otherGst.amountPaid) || 0) + invTake);
+            otherGst.balanceDue = round2(Math.max(0, otherGst.grandTotal - otherGst.amountPaid));
+            otherGst.paymentStatus =
+              otherGst.balanceDue === 0 ? 'Paid' : otherGst.amountPaid > 0 ? 'Partial' : 'Unpaid';
+            otherGst.paymentMode = mode;
+            otherGst.transactionId = mode === 'online' ? trimmedTxnId : null;
+            if (otherGst.balanceDue === 0) otherGst.paidAt = paymentDate;
+            await otherGst.save();
+          }
+        }
+        if (other.serviceChargeId) {
+          await ServiceCharge.findByIdAndUpdate(other.serviceChargeId, {
+            paymentStatus: other.status === 'Paid' ? 'Paid' : 'Pending',
+            paymentMode: mode,
+            transactionId: mode === 'online' ? trimmedTxnId : null,
+          });
+        }
+
+        settledOtherBills.push(other.description || `${other.month}/${other.year}`);
+        appliedToOtherBills = round2(appliedToOtherBills + take);
+        leftover = round2(Math.max(0, leftover - take));
+      }
+    }
+
+    // Apply any remaining amount to unbilled customer.remainingBalance BEFORE creating advance credit
+    const oldRemainingBalance = round2(Math.max(0, Number(customer.remainingBalance) || 0));
+    const remainingAfterBills = round2(
+      Math.max(0, oldRemainingBalance - appliedToCurrent - appliedToOtherBills)
+    );
+    const appliedToUnbilled = round2(Math.min(remainingAfterBills, leftover));
+    const extraAdvance = round2(Math.max(0, leftover - appliedToUnbilled));
+
+    customer.remainingBalance = round2(Math.max(0, remainingAfterBills - appliedToUnbilled));
+    if (extraAdvance > 0) {
+      customer.advanceAmount = round2((Number(customer.advanceAmount) || 0) + extraAdvance);
+    }
+
+    // Record exact non-duplicated payment amount on the selected bill so staff settlement sums equal paidAmount
+    const amountRecordedOnSelected = round2(paidAmount - appliedToOtherBills);
+    collection.amountPaid = round2((Number(collection.amountPaid) || 0) + amountRecordedOnSelected);
     collection.paymentMode = mode;
     collection.transactionId = mode === 'online' ? trimmedTxnId : null;
     if (req.user) {
@@ -680,11 +750,11 @@ const makePayment = async (req, res, next) => {
     }
 
     collection.payments.push({
-      amount: paidAmount,
+      amount: amountRecordedOnSelected,
       paymentMode: mode,
       transactionId: mode === 'online' ? trimmedTxnId : null,
       collectedBy: req.user.id,
-      date: new Date(),
+      date: paymentDate,
     });
 
     const noteParts = [];
@@ -695,6 +765,14 @@ const makePayment = async (req, res, next) => {
       noteParts.push(collection.description);
     } else {
       noteParts.push(`Bill ${collection.month}/${collection.year}`);
+    }
+    if (settledOtherBills.length > 0) {
+      noteParts.push(`+ Cleared ${settledOtherBills.length} prior bill(s)`);
+    } else if (appliedToUnbilled > 0) {
+      noteParts.push(`+ ₹${appliedToUnbilled} Prior Balance`);
+    }
+    if (extraAdvance > 0) {
+      noteParts.push(`+ ₹${extraAdvance} Advance`);
     }
     if (mode === 'online' && trimmedTxnId) noteParts.push(`Ref: ${trimmedTxnId}`);
 
@@ -926,7 +1004,10 @@ const getcurrentmonthcollection = async (req, res, next) => {
         { 'payments.date': { $gte: currentMonthStart } },
       ],
     })
-      .populate('customerId', 'name mobile address status isGstCustomer companyName gstin planId')
+      .populate(
+        'customerId',
+        'name mobile address status isGstCustomer companyName gstin planId remainingBalance advanceAmount'
+      )
       .populate('userId', 'userName')
       .populate('payments.collectedBy', 'userName')
       .sort({ year: -1, month: -1, updatedAt: -1 });
